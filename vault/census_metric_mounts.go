@@ -54,15 +54,45 @@ type MountMetrics struct {
 // MountAttributionMap is a map from mount_accessor to mount metadata for attribution
 type MountAttributionMap map[string]logical.MountAttribution
 
+// snapshotMountEntry returns a private copy of the fields that metric collection
+// reads from a mount entry. The copy shares no mutable state with the live entry,
+// so it can be used after mountsLock has been released. Remount and tune operations
+// mutate the live entry under mountsLock, which is why values are copied rather than
+// the pointer being retained.
+func snapshotMountEntry(e *MountEntry) *MountEntry {
+	options := make(map[string]string, len(e.Options))
+	for k, v := range e.Options {
+		options[k] = v
+	}
+	return &MountEntry{
+		Table:            e.Table,
+		Path:             e.Path,
+		Type:             e.Type,
+		UUID:             e.UUID,
+		BackendAwareUUID: e.BackendAwareUUID,
+		Accessor:         e.Accessor,
+		Config:           e.Config,
+		Options:          options,
+		Local:            e.Local,
+		NamespaceID:      e.NamespaceID,
+		namespace:        e.namespace,
+		Version:          e.Version,
+		RunningVersion:   e.RunningVersion,
+		RunningSha256:    e.RunningSha256,
+	}
+}
+
 // CountMetricsSecretMounts performs a single iteration through mount entries
 // and collects all required metrics for both replicated and local mounts.
+//
+// mountsLock is held only while the mount table is copied. The per-engine and KV
+// collection, which issues storage LIST/READ requests, runs against the copies
+// without the lock, so mount and auth writers are not blocked for the duration of
+// the scan.
 func (c *Core) CountMetricsSecretMounts(officialOnly bool, collectAttribution bool) (*MountMetrics, error) {
 	if c.Sealed() {
 		return nil, fmt.Errorf("core is sealed, cannot access mount table")
 	}
-
-	c.mountsLock.RLock()
-	defer c.mountsLock.RUnlock()
 
 	metrics := &MountMetrics{
 		ReplicatedRoleCounts:                 &RoleCounts{},
@@ -81,14 +111,26 @@ func (c *Core) CountMetricsSecretMounts(officialOnly bool, collectAttribution bo
 		LocalManagedKeyAttribution:           make(map[string]MountAttributionMap),
 	}
 
+	// Copy the mount table under the read lock, then release it before any storage
+	// access. Writers (mount, auth enable, unmount, remount) can proceed while the
+	// collection below runs.
+	c.mountsLock.RLock()
 	if c.mounts == nil {
+		c.mountsLock.RUnlock()
 		return metrics, nil
 	}
+	entries := make([]*MountEntry, 0, len(c.mounts.Entries))
+	for _, entry := range c.mounts.Entries {
+		entries = append(entries, snapshotMountEntry(entry))
+	}
+	c.mountsLock.RUnlock()
 
 	ctx := namespace.RootContext(c.activeContext)
 
-	// Iterate through all mount entries
-	for _, entry := range c.mounts.Entries {
+	// Iterate through the snapshot. Mounts added after the copy are not counted in
+	// this run; mounts removed after it are handled by the router returning an error,
+	// which the collectors treat as zero.
+	for _, entry := range entries {
 		if officialOnly && !c.isOfficialPlugin(ctx, entry) {
 			continue
 		}
